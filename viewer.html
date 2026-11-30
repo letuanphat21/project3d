@@ -19,6 +19,7 @@
   </script>
   <script src="sample-data.js"></script>
   <script src="building3d.js"></script>
+  <script src="groundSource.js"></script>
 </head>
 <body>
   <div id="app"></div>
@@ -43,24 +44,41 @@
     const KEY = 'project3d';
     function saved() { try { const s = localStorage.getItem(KEY); return s ? JSON.parse(s) : null; } catch { return null; } }
 
+    // Nền nét: dự án có file gốc của tổng mặt bằng (PDF / ảnh lớn) → mặt đất vẽ lại từ file gốc, bay sát vẫn nét.
+    // File gốc nằm trong kho của trình duyệt (admin đã tải lên), hoặc kèm trong JSON (ground.sourceData).
+    let groundKey = '';
+    async function show(d, opts) {
+      if (d.ground?.sourceData) {
+        try { d.ground.source = await GroundSource.importDataUrl(d.ground.sourceData, d.ground.source); } catch {}
+        delete d.ground.sourceData;
+      }
+      viewer.load(d, opts);
+      const s = d.ground?.source, key = s ? s.id + '#' + (s.page || 1) : '';
+      if (key === groundKey) return;
+      groundKey = key;
+      if (!s) { viewer.setGroundSource(null); return; }
+      // chưa có file gốc trên máy này thì vẫn hiện ảnh xem trước như cũ
+      GroundSource.open(s).then(h => { if (groundKey === key) viewer.setGroundSource(h); }).catch(() => {});
+    }
+
     const src = new URLSearchParams(location.search).get('src');
     if (src) {
-      fetch(src).then(r => r.json()).then(d => viewer.load(d)).catch(err => { alert('Không tải được ' + src + ': ' + err.message); viewer.load(SAMPLE_PROJECT); });
+      fetch(src).then(r => r.json()).then(d => show(d)).catch(err => { alert('Không tải được ' + src + ': ' + err.message); show(SAMPLE_PROJECT); });
     } else {
-      viewer.load(saved() || SAMPLE_PROJECT);
+      show(saved() || SAMPLE_PROJECT);
     }
 
     // admin lưu ở tab khác → tự cập nhật
-    window.addEventListener('storage', e => { if (e.key === KEY && !src) { const d = saved(); if (d) viewer.load(d, { keepCamera: true }); } });
+    window.addEventListener('storage', e => { if (e.key === KEY && !src) { const d = saved(); if (d) show(d, { keepCamera: true }); } });
 
     const file = document.getElementById('file');
     document.getElementById('btnImport').onclick = () => file.click();
     file.onchange = async () => {
       const f = file.files[0]; if (!f) return;
-      try { viewer.load(JSON.parse(await f.text())); } catch (err) { alert('File JSON không hợp lệ: ' + err.message); }
+      try { await show(JSON.parse(await f.text())); } catch (err) { alert('File JSON không hợp lệ: ' + err.message); }
       file.value = '';
     };
-    document.getElementById('btnSample').onclick = () => viewer.load(SAMPLE_PROJECT);
+    document.getElementById('btnSample').onclick = () => show(SAMPLE_PROJECT);
   </script>
 </body>
 </html>

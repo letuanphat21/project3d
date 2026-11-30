@@ -492,6 +492,12 @@
 
     // ---- state
     let data = null, towers = [], pickables = [], selected = null, selectedFloor = null, groundTex = null, overviewView = null;
+    // Nền nét (groundSource.js): khi có file gốc (PDF / ảnh lớn) thì mặt đất vẽ lại từ file gốc thay cho ảnh 3000px:
+    // 1 lớp nền cả khu (cỡ texture lớn nhất máy cho phép) + 1 "tấm nét" phủ đúng vùng camera đang nhìn,
+    // vẽ lại sau khi camera dừng → bay sát vào tòa vẫn đọc rõ chữ / nét trên tổng mặt bằng.
+    let gsrc = null, siteMesh = null, siteMat = null, baseTex = null;
+    let patch = null, patchTex = null, patchKey = '', patchToken = 0, lastCamKey = '', camStill = 0;
+    const MAX_TEX = Math.min(renderer.capabilities.maxTextureSize || 4096, window.innerWidth < 900 ? 4096 : 8192);
 
     function extrude(poly, height, baseY) {
       const shape = new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, y)));
@@ -521,6 +527,9 @@
       disposeTree(world);
       world.clear();
       if (groundTex) { groundTex.dispose(); groundTex = null; }
+      if (baseTex) { baseTex.dispose(); baseTex = null; }
+      if (patchTex) { patchTex.dispose(); patchTex = null; }
+      patch = null; siteMesh = null; siteMat = null; patchKey = ''; patchToken++;
       towers = []; pickables = []; selected = null; selectedFloor = null;
     }
 
@@ -566,16 +575,18 @@
       outer.receiveShadow = true;
       world.add(outer);
 
-      const siteMat = new THREE.MeshStandardMaterial({ color: '#e8eef2', roughness: 1 });
+      siteMat = new THREE.MeshStandardMaterial({ color: '#e8eef2', roughness: 1 });
       const site = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), siteMat);
+      siteMesh = site;
       site.scale.set(W, 1, H);
       site.position.set(W / 2, 0, H / 2);
       site.receiveShadow = true;
       world.add(site);
 
+      if (gsrc) refreshBase();   // có file gốc → nền vẽ từ file gốc (ảnh 3000px bên dưới chỉ để hiện tạm)
       if (data.ground.image) {
         new THREE.TextureLoader().load(data.ground.image, tex => {
-          if (!site.parent) { tex.dispose(); return; }
+          if (!site.parent || baseTex) { tex.dispose(); return; }
           tex.colorSpace = THREE.SRGBColorSpace;
           tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
           groundTex = tex;
@@ -602,6 +613,91 @@
           i++;
         }
       }
+    }
+
+    // ---- nền nét từ file gốc
+    const canvasTex = c => {
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+      return t;
+    };
+    // Lớp nền cả khu: vẽ cả trang / ảnh gốc ở cỡ texture lớn nhất máy cho phép
+    function refreshBase() {
+      const src = gsrc, mat = siteMat, token = patchToken;
+      if (!src || !mat) return;
+      const asp = src.width / src.height, w = asp >= 1 ? MAX_TEX : MAX_TEX * asp, h = asp >= 1 ? MAX_TEX / asp : MAX_TEX;
+      src.render(0, 0, 1, 1, w, h, '3d-base').then(c => {
+        if (token !== patchToken || mat !== siteMat) return;
+        if (baseTex) baseTex.dispose();
+        baseTex = canvasTex(c);
+        if (groundTex && mat.map === groundTex) { groundTex.dispose(); groundTex = null; }
+        mat.map = baseTex; mat.color.set('#ffffff'); mat.needsUpdate = true;
+      }).catch(() => {});
+    }
+    // Vùng mặt đất camera đang nhìn (mét, kẹp trong khu): chiếu các điểm trên khung hình xuống mặt đất y = 0
+    const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), fpRay = new THREE.Raycaster(), fpHit = new THREE.Vector3();
+    function footprint() {
+      const W = data.ground.widthMeters, H = data.ground.heightMeters;
+      const far = camera.position.distanceTo(controls.target) * 3;
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) {
+        fpRay.setFromCamera({ x: i / 2 - 1, y: j / 2 - 1 }, camera);
+        let p = fpRay.ray.intersectPlane(groundPlane, fpHit);
+        // tia hướng lên trời / quá xa → lấy điểm ở khoảng cách giới hạn quanh điểm đang nhìn
+        if (!p || p.distanceTo(controls.target) > far) p = fpRay.ray.at(far, fpHit), p.y = 0;
+        x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); z0 = Math.min(z0, p.z); z1 = Math.max(z1, p.z);
+      }
+      x0 = Math.max(0, x0); z0 = Math.max(0, z0); x1 = Math.min(W, x1); z1 = Math.min(H, z1);
+      return x1 - x0 > 1 && z1 - z0 > 1 ? { x0, z0, x1, z1 } : null;
+    }
+    // Tấm nét phủ vùng đang nhìn: chỉ vẽ khi vùng đó nhỏ hơn hẳn cả khu (đã đủ nét thì thôi)
+    function refreshPatch() {
+      if (!gsrc || !siteMesh) return;
+      const W = data.ground.widthMeters, H = data.ground.heightMeters;
+      const fp = footprint();
+      const baseRes = MAX_TEX / Math.max(W, H);   // px / mét của lớp nền cả khu
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const screen = Math.max(renderer.domElement.clientWidth, renderer.domElement.clientHeight) * dpr * 1.25;
+      if (!fp) { if (patch) patch.visible = false; return; }
+      const fw = fp.x1 - fp.x0, fh = fp.z1 - fp.z0;
+      const long = Math.min(MAX_TEX, Math.max(1024, screen));
+      const pw = fw >= fh ? long : long * fw / fh, ph = fw >= fh ? long * fh / fw : long;
+      if (pw / fw < baseRes * 1.3) { if (patch) patch.visible = false; return; }   // nền cả khu đã đủ nét ở vùng này
+      const key = [fp.x0, fp.z0, fw, fh].map(v => v.toFixed(1)).join(',') + '|' + Math.round(pw);
+      if (key === patchKey) return;
+      patchKey = key;
+      const token = ++patchToken;
+      gsrc.render(fp.x0 / W, fp.z0 / H, fw / W, fh / H, pw, ph, '3d-patch').then(c => {
+        if (token !== patchToken || !siteMesh) return;
+        if (!patch) {
+          patch = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+            new THREE.MeshStandardMaterial({ roughness: 1, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+          patch.receiveShadow = true;
+          patch.renderOrder = 1;
+          world.add(patch);
+        }
+        if (patchTex) patchTex.dispose();
+        patchTex = canvasTex(c);
+        patch.material.map = patchTex; patch.material.needsUpdate = true;
+        patch.scale.set(fw, 1, fh);
+        patch.position.set(fp.x0 + fw / 2, 0.02, fp.z0 + fh / 2);
+        patch.visible = true;
+      }).catch(() => {});
+    }
+    // Gắn / gỡ file gốc cho nền (admin + viewer gọi sau khi mở GroundSource)
+    function setGroundSource(src) {
+      if (src === gsrc) return;
+      gsrc = src;
+      patchKey = ''; patchToken++;
+      if (patch) patch.visible = false;
+      if (!src) {
+        if (baseTex && siteMat) { siteMat.map = null; siteMat.needsUpdate = true; baseTex.dispose(); baseTex = null; }
+        if (data) load(data._raw, { keepCamera: true });   // dựng lại nền theo ảnh thường
+        return;
+      }
+      refreshBase();
+      camStill = 0; lastCamKey = '';
     }
 
     // ---- dựng 1 tòa
@@ -727,6 +823,7 @@
     function load(raw, { keepCamera = false } = {}) {
       clearWorld();
       data = normalize(raw);
+      data._raw = raw;
       buildGround();
       data.towers.forEach(buildTower);
 
@@ -1182,6 +1279,11 @@
         if (k >= 1) flight = null;
       }
       controls.update();
+      if (gsrc && data) {
+        const k = camera.position.toArray().map(v => v.toFixed(2)).join() + controls.target.toArray().map(v => v.toFixed(2)).join() + renderer.domElement.clientWidth;
+        if (k !== lastCamKey) { lastCamKey = k; camStill = performance.now(); }
+        else if (camStill && performance.now() - camStill > 300) { camStill = 0; refreshPatch(); }
+      }
       renderer.render(scene, camera);
       labelRenderer.render(scene, camera);
     });
@@ -1196,7 +1298,7 @@
       container.innerHTML = '';
     }
 
-    return { load, select, selectFloor, back, dispose, get data() { return data; } };
+    return { load, select, selectFloor, back, dispose, setGroundSource, get data() { return data; } };
   }
 
   window.Project3D = { create, normalize, STATUS, util: { polyArea, polyCentroid, bbox, parseRanges, parseOverrides, unitCells, facadeSegments, facadeDirection } };

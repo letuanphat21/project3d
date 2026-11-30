@@ -154,6 +154,7 @@
   </script>
   <script src="sample-data.js"></script>
   <script src="building3d.js"></script>
+  <script src="groundSource.js"></script>
 </head>
 <body>
 <header>
@@ -166,7 +167,7 @@
   <span class="sp"></span>
   <span id="saveState"></span>
   <input id="fileJson" type="file" accept=".json,application/json" hidden>
-  <input id="fileImg" type="file" accept="image/*" hidden>
+  <input id="fileImg" type="file" accept="image/*,.pdf,application/pdf" hidden>
   <input id="fileLayout" type="file" accept="image/*,.pdf,application/pdf" hidden>
 </header>
 
@@ -202,7 +203,7 @@
         <label>Hướng Bắc lệch (độ)<input id="pNorth" type="number" step="1" title="0 = phía trên ảnh là hướng Bắc. Nếu Bắc lệch sang phải 30° thì nhập 30."></label>
         <div class="muted" style="align-self:end">0 = phía trên ảnh là Bắc. Dùng để tự tính hướng căn.</div>
         <div class="full row">
-          <button id="btnImg">🖼 Tải ảnh mặt bằng tổng thể</button>
+          <button id="btnImg" title="Ảnh (JPG / PNG / WebP) hoặc PDF. PDF / ảnh lớn được giữ nguyên file gốc nên phóng to vẫn nét">🖼 Tải ảnh / PDF mặt bằng tổng thể</button>
           <button id="btnImgClear" class="danger">Bỏ ảnh</button>
         </div>
         <div class="full muted" id="imgInfo"></div>
@@ -318,6 +319,9 @@ const KEY = 'project3d';
 const PALETTE = [['#0d9488', '#7dd3c0'], ['#2563eb', '#93c5fd'], ['#db2777', '#f9a8d4'], ['#ea580c', '#fdba74'], ['#7c3aed', '#c4b5fd'], ['#65a30d', '#bef264']];
 const $ = id => document.getElementById(id);
 const round = v => Math.round(v * 10) / 10;
+// Xoay / co giãn cả tòa: giữ chính xác tới mm. Làm tròn 0,1 m ở đây làm căn lệch, cạnh xiên bị răng cưa
+// (nhất là khi nền chưa đo tỉ lệ, cả tòa chỉ vài mét). Thao tác vẽ / kéo tay vẫn làm tròn 0,1 m như cũ.
+const fine = v => Math.round(v * 1000) / 1000;
 const uid = () => 't' + Math.random().toString(36).slice(2, 8);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -341,6 +345,8 @@ let draft = [];                             // điểm đang vẽ
 let rectDrag = null, measurePts = [];
 let mouseW = null;                          // vị trí chuột (mét)
 let bgImg = null;
+// Nền nét (groundSource.js): file gốc PDF / ảnh lớn. bgHi = vùng đang nhìn đã vẽ ở đúng độ phân giải màn hình.
+let bgSrc = null, bgHi = null, bgHiKey = '', bgHiTimer = 0, bgSrcErr = '';
 const view = { scale: 3, ox: 40, oy: 40 };  // px/mét và độ lệch
 
 function towerById(id) { return project.towers.find(t => t.id === id); }
@@ -429,7 +435,7 @@ function stepHistory(d) {
   } else setSel(project.towers[0]?.id || null, project.towers[0]?.plans.length ? 0 : -1);
   activeVertex = -1; drag = null;
   if (mode !== 'select') setMode('select');
-  if (project.ground.image !== oldImg) loadBgImage();
+  if (project.ground.image !== oldImg) loadBgImage(); else loadBgSource();
   renderPanel();
   commit({ record: false });
   updateUndoBtns();
@@ -440,10 +446,49 @@ $('btnRedo').onclick = () => stepHistory(1);
 
 function loadBgImage() {
   bgImg = null;
+  loadBgSource();
   if (!project.ground.image) { draw(); return; }
   const img = new Image();
   img.onload = () => { bgImg = img; draw(); };
   img.src = project.ground.image;
+}
+// File gốc của nền (PDF / ảnh lớn) → vẽ nét vùng đang nhìn trên mặt bằng 2D + nền nét cho xem trước 3D
+let bgSrcId = '';
+function loadBgSource() {
+  const s = project.ground.source, id = s ? s.id + '#' + (s.page || 1) : '';
+  if (id === bgSrcId) return;
+  bgSrcId = id; bgSrc = null; bgHi = null; bgHiKey = ''; bgSrcErr = '';
+  if (typeof preview !== 'undefined') preview.setGroundSource(null);
+  if (!s) { renderPanel(); return; }
+  GroundSource.open(s).then(h => {
+    if (bgSrcId !== id) return;
+    bgSrc = h; draw();
+    preview.setGroundSource(h);
+  }).catch(err => {
+    if (bgSrcId !== id) return;
+    bgSrcErr = err.message; renderPanel();
+  });
+}
+// Vẽ lại vùng đang nhìn từ file gốc khi đã dừng zoom / kéo (chỉ khi ảnh xem trước không còn đủ nét)
+function scheduleBgHi() {
+  if (!bgSrc) return;
+  const r = cv.getBoundingClientRect(), dpr = Math.min(devicePixelRatio, 2);
+  const W = project.ground.widthMeters, H = project.ground.heightMeters;
+  const [a0, b0] = toW(0, 0), [a1, b1] = toW(r.width, r.height);
+  const x0 = Math.max(0, a0), y0 = Math.max(0, b0), x1 = Math.min(W, a1), y1 = Math.min(H, b1);
+  const previewRes = bgImg ? bgImg.naturalWidth / W : 0;   // px ảnh xem trước / mét
+  if (x1 - x0 <= 0 || y1 - y0 <= 0 || view.scale * dpr <= previewRes * 1.05) { bgHi = null; bgHiKey = ''; return; }
+  const key = [x0, y0, x1, y1, view.scale].map(v => v.toFixed(3)).join(',');
+  if (key === bgHiKey) return;
+  clearTimeout(bgHiTimer);
+  bgHiTimer = setTimeout(() => {
+    bgHiKey = key;
+    const pw = Math.min(8192, (x1 - x0) * view.scale * dpr), ph = Math.min(8192, (y1 - y0) * view.scale * dpr);
+    bgSrc.render(x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H, pw, ph, '2d').then(c => {
+      if (bgHiKey !== key) return;
+      bgHi = { c, x0, y0, x1, y1 }; draw();
+    }).catch(() => {});
+  }, 120);
 }
 
 // =====================================================================
@@ -528,6 +573,11 @@ function draw() {
   ctx.fillStyle = '#f8fafc';
   ctx.fillRect(gx, gy, W * view.scale, H * view.scale);
   if (bgImg) ctx.drawImage(bgImg, gx, gy, W * view.scale, H * view.scale);
+  if (bgHi) {   // vùng đã vẽ nét từ file gốc (đặt theo toạ độ mét nên kéo / zoom vẫn đúng chỗ, tới khi vẽ lại)
+    const [hx, hy] = toS([bgHi.x0, bgHi.y0]);
+    ctx.drawImage(bgHi.c, hx, hy, (bgHi.x1 - bgHi.x0) * view.scale, (bgHi.y1 - bgHi.y0) * view.scale);
+  }
+  scheduleBgHi();
 
   // lưới
   const step = niceStep(40), [wx0, wy0] = toW(0, 0), [wx1, wy1] = toW(r.width, r.height);
@@ -601,6 +651,7 @@ function draw() {
       ctx.fillRect(x - 5, y - 5, 10, 10); ctx.strokeRect(x - 5, y - 5, 10, 10);
     });
   }
+  drawGizmo();
   if (snapMark && (mode === 'draw' || drag?.type === 'vertex')) {
     const [x, y] = toS(snapMark);
     ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2;
@@ -737,7 +788,7 @@ function updateHint() {
   } else if (unitEdit) {
     h = 'SỬA CĂN: bấm vào căn để chọn · kéo căn để di chuyển · kéo ô vuông để sửa góc (tự hít vào góc/cạnh, giữ Alt để tắt) · nhấp đúp lên cạnh để thêm góc · Delete xóa · Esc thoát. Nét đỏ = phần mặt tiền của căn.';
   } else {
-    h = 'Bấm vào tòa để chọn · kéo để di chuyển cả tòa (giữ Alt: chỉ lát cắt) · kéo ô vuông để sửa góc · nhấp đúp lên cạnh để thêm góc · Delete xóa góc/lát cắt · cuộn để zoom · kéo nền để di chuyển';
+    h = 'Bấm vào tòa để chọn · kéo để di chuyển cả tòa (giữ Alt: chỉ lát cắt) · kéo nút tròn ở góc khung để co giãn, cầm núm trên khung để xoay (Shift: bước 15°) · kéo ô vuông để sửa góc · nhấp đúp lên cạnh để thêm góc · Delete xóa góc/lát cắt · cuộn để zoom · kéo nền để di chuyển';
   }
   $('hintBar').textContent = h;
   document.querySelectorAll('#toolbar [data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
@@ -817,6 +868,97 @@ function hitEdge(sx, sy) {
   return best;
 }
 
+// ---- khung xoay / co giãn trên mặt bằng
+// Tòa đang chọn có khung bao: kéo 4 nút góc để phóng to / thu nhỏ (giữ tâm), cầm núm tròn phía trên để xoay
+// (giữ Shift: bước 15°). Đang ✥ Canh thì chỉ áp cho mẫu tầng đang canh, giống kéo dời.
+// Ảnh layout của mẫu tầng đi theo (mapTower tự suy ra co giãn / xoay).
+const GZ = { pad: 13, rotGap: 34, hit: 11 };
+function gizmoBox() {
+  if (drag?.type === 'gizmo') return drag.box;
+  if (mode !== 'select' || unitEdit) return null;
+  const t = selTower(); if (!t || !t.plans.length) return null;
+  const only = alignMode && sel.plan >= 0 ? sel.plan : -1;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  t.plans.forEach((p, i) => {
+    if (only >= 0 && i !== only) return;
+    const b = bbox(p.polygon); x0 = Math.min(x0, b[0]); y0 = Math.min(y0, b[1]); x1 = Math.max(x1, b[2]); y1 = Math.max(y1, b[3]);
+  });
+  if (!(x1 > x0)) return null;
+  return { t, only, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, hw: (x1 - x0) / 2, hh: (y1 - y0) / 2, ang: 0 };
+}
+// toạ độ màn hình của 4 nút góc (lùi ra ngoài khung một chút để không đè lên góc tòa) + núm xoay
+function gizmoHandles(b) {
+  const ca = Math.cos(b.ang), sa = Math.sin(b.ang);
+  const at = (u, v) => toS([b.cx + u * ca - v * sa, b.cy + u * sa + v * ca]);
+  const [cx, cy] = toS([b.cx, b.cy]);
+  const out = ([x, y], d) => { const L = Math.hypot(x - cx, y - cy) || 1; return [x + (x - cx) / L * d, y + (y - cy) / L * d]; };
+  const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => at(u * b.hw, v * b.hh));
+  const top = at(0, -b.hh);
+  return { box: corners, corners: corners.map(c => out(c, GZ.pad)), top, rot: out(top, GZ.rotGap), c: [cx, cy] };
+}
+function hitGizmo(sx, sy) {
+  const b = gizmoBox(); if (!b) return null;
+  const h = gizmoHandles(b);
+  if (Math.hypot(h.rot[0] - sx, h.rot[1] - sy) < GZ.hit) return { kind: 'rotate', b };
+  const i = h.corners.findIndex(([x, y]) => Math.hypot(x - sx, y - sy) < GZ.hit);
+  return i >= 0 ? { kind: 'scale', b, i } : null;
+}
+function drawGizmo() {
+  const b = gizmoBox(); if (!b) return;
+  const h = gizmoHandles(b), col = b.t.color;
+  ctx.save();
+  ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2; ctx.strokeStyle = col;
+  ctx.beginPath(); h.box.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(...h.top); ctx.lineTo(...h.rot); ctx.stroke();
+  // núm xoay
+  ctx.fillStyle = drag?.type === 'gizmo' && drag.kind === 'rotate' ? col : '#fff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(h.rot[0], h.rot[1], 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = drag?.kind === 'rotate' ? '#fff' : col; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(h.rot[0], h.rot[1], 4, -Math.PI * .9, Math.PI * .5); ctx.stroke();
+  // nút góc co giãn
+  h.corners.forEach(([x, y], i) => {
+    const on = drag?.type === 'gizmo' && drag.kind === 'scale' && drag.i === i;
+    ctx.fillStyle = on ? col : '#fff'; ctx.strokeStyle = col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 6.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  });
+  // nhãn khi đang kéo: góc xoay / tỉ lệ + chiều ngang mới
+  if (drag?.type === 'gizmo' && drag.label) {
+    const [mx, my] = drag.mouse;
+    ctx.font = '600 12px system-ui, sans-serif';
+    const w = ctx.measureText(drag.label).width + 14;
+    ctx.fillStyle = 'rgba(15,23,42,.88)';
+    ctx.beginPath(); ctx.roundRect(mx + 14, my + 12, w, 22, 6); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(drag.label, mx + 21, my + 23);
+  }
+  ctx.restore();
+}
+function gizmoDrag(raw, sx, sy, shift) {
+  const d = drag, b0 = d.b0, t = d.t;
+  const ax = raw[0] - b0.cx, ay = raw[1] - b0.cy;
+  let fn;
+  if (d.kind === 'rotate') {
+    let a = Math.atan2(ay, ax) - d.a0;
+    a = Math.atan2(Math.sin(a), Math.cos(a));   // về khoảng -180°…180°
+    if (shift) a = Math.round(a / (Math.PI / 12)) * (Math.PI / 12);
+    const ca = Math.cos(a), sa = Math.sin(a);
+    fn = ([x, y]) => [fine(b0.cx + (x - b0.cx) * ca - (y - b0.cy) * sa), fine(b0.cy + (x - b0.cx) * sa + (y - b0.cy) * ca)];
+    d.box = Object.assign({}, b0, { ang: a });
+    d.label = `↻ ${(a * 180 / Math.PI).toFixed(1)}°`;
+  } else {
+    const k = Math.min(20, Math.max(.05, Math.hypot(ax, ay) / d.r0));
+    fn = ([x, y]) => [fine(b0.cx + (x - b0.cx) * k), fine(b0.cy + (y - b0.cy) * k)];
+    d.box = Object.assign({}, b0, { hw: b0.hw * k, hh: b0.hh * k });
+    d.label = `× ${k.toFixed(2)}`;
+  }
+  t.plans = JSON.parse(JSON.stringify(d.orig));
+  mapTower(t, fn, d.only);
+  d.moved = true;
+  d.mouse = [sx, sy];
+}
+
 // ---- chuột
 let drag = null;
 const evPos = e => { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
@@ -845,6 +987,15 @@ cv.addEventListener('pointerdown', e => {
     return;
   }
   // select
+  const gh = hitGizmo(sx, sy);
+  if (gh) {
+    const b0 = gh.b, t = b0.t;
+    drag = { type: 'gizmo', kind: gh.kind, i: gh.i, t, only: b0.only, b0, box: b0, moved: false, mouse: [sx, sy], label: '',
+      orig: JSON.parse(JSON.stringify(t.plans)),
+      a0: Math.atan2(w[1] - b0.cy, w[0] - b0.cx), r0: Math.max(.01, Math.hypot(w[0] - b0.cx, w[1] - b0.cy)) };
+    draw();
+    return;
+  }
   const vi = hitVertex(sx, sy);
   if (vi >= 0) { activeVertex = vi; drag = { type: 'vertex', i: vi, poly: editPoly(), moved: false }; draw(); return; }
 
@@ -883,6 +1034,10 @@ cv.addEventListener('pointermove', e => {
   $('coord').textContent = `x ${raw[0].toFixed(1)} m · y ${raw[1].toFixed(1)} m`;
   if (mode === 'draw') mouseW = snapPt(raw, sx, sy, null, e.altKey);
   if (rectDrag && !rectDrag.active && Math.hypot(sx - rectDrag.sx, sy - rectDrag.sy) > 6) rectDrag.active = true;
+  if (mode === 'select' && !drag) {
+    const gh = hitGizmo(sx, sy);
+    cv.style.cursor = !gh ? 'default' : gh.kind === 'rotate' ? 'grab' : (gh.i % 2 ? 'nesw-resize' : 'nwse-resize');
+  } else if (drag?.type === 'gizmo' && drag.kind === 'rotate') cv.style.cursor = 'grabbing';
   if (drag?.type === 'pan') {
     view.ox += sx - drag.sx; view.oy += sy - drag.sy; drag.sx = sx; drag.sy = sy;
   } else if (drag?.type === 'vertex') {
@@ -890,7 +1045,7 @@ cv.addEventListener('pointermove', e => {
   } else if (drag?.type === 'move') {
     const dx = round(raw[0] - drag.start[0]), dy = round(raw[1] - drag.start[1]);
     const t = selTower();
-    const mv = ([x, y]) => [round(x + dx), round(y + dy)];
+    const mv = ([x, y]) => [fine(x + dx), fine(y + dy)];   // dời theo bước 0,1 m nhưng giữ nguyên độ chính xác của góc (không làm lệch tòa đã xoay)
     t.plans.forEach((p, i) => {
       if (!drag.whole && i !== sel.plan) return;
       p.polygon = drag.orig[i].polygon.map(mv);
@@ -901,9 +1056,11 @@ cv.addEventListener('pointermove', e => {
       }
     });
     drag.moved = drag.moved || dx !== 0 || dy !== 0;
+  } else if (drag?.type === 'gizmo') {
+    gizmoDrag(raw, sx, sy, e.shiftKey);
   } else if (drag?.type === 'moveUnit') {
     const dx = round(raw[0] - drag.start[0]), dy = round(raw[1] - drag.start[1]);
-    selUnit().polygon = drag.orig.map(([x, y]) => [round(x + dx), round(y + dy)]);
+    selUnit().polygon = drag.orig.map(([x, y]) => [fine(x + dx), fine(y + dy)]);
     drag.moved = drag.moved || dx !== 0 || dy !== 0;
   }
   draw();
@@ -1017,7 +1174,7 @@ window.addEventListener('keydown', e => {
   if (alignMode && e.key.startsWith('Arrow') && selPlan()) {   // nhích mẫu đang canh
     e.preventDefault();
     const st = e.shiftKey ? 1 : .1, dx = e.key === 'ArrowLeft' ? -st : e.key === 'ArrowRight' ? st : 0, dy = e.key === 'ArrowUp' ? -st : e.key === 'ArrowDown' ? st : 0;
-    mapTower(selTower(), ([x, y]) => [round(x + dx), round(y + dy)], sel.plan);
+    mapTower(selTower(), ([x, y]) => [fine(x + dx), fine(y + dy)], sel.plan);
     commit(); return;
   }
   if (e.key === 'v' || e.key === 'V') setMode('select');
@@ -1081,7 +1238,7 @@ function finishMeasure() {
   if (target) {   // co giãn riêng mẫu, giữ điểm đầu đứng yên
     const t = towerById(target.towerId), k = real / cur;
     if (!t?.plans[target.plan]) return;
-    mapTower(t, ([x, y]) => [round(a[0] + (x - a[0]) * k), round(a[1] + (y - a[1]) * k)], target.plan);
+    mapTower(t, ([x, y]) => [fine(a[0] + (x - a[0]) * k), fine(a[1] + (y - a[1]) * k)], target.plan);
     setSel(t.id, target.plan); renderPanel(); commit();
     return;
   }
@@ -1093,14 +1250,14 @@ function scalePlanTo(t, i, newW) {
   if (!(newW > 0) || w < .01) return;
   const k = newW / w;
   const ax = scaleAnchor === 'r' ? x1 : scaleAnchor === 'c' ? (x0 + x1) / 2 : x0, ay = scaleAnchor === 'c' ? (y0 + y1) / 2 : y0;
-  mapTower(t, ([x, y]) => [round(ax + (x - ax) * k), round(ay + (y - ay) * k)], i);
+  mapTower(t, ([x, y]) => [fine(ax + (x - ax) * k), fine(ay + (y - ay) * k)], i);
 }
 
 // Co giãn toàn bộ (ảnh nền + tất cả tòa) — dùng khi chỉnh tỉ lệ
 function rescaleAll(f) {
   project.ground.widthMeters = round(project.ground.widthMeters * f);
   project.ground.heightMeters = round(project.ground.heightMeters * f);
-  for (const t of project.towers) mapTower(t, ([x, y]) => [round(x * f), round(y * f)]);
+  for (const t of project.towers) mapTower(t, ([x, y]) => [fine(x * f), fine(y * f)]);
   view.scale /= f;
   renderPanel();
   commit({ keepCamera: false });
@@ -1115,9 +1272,13 @@ function renderPanel() {
   $('pW').value = project.ground.widthMeters;
   $('pH').value = project.ground.heightMeters;
   $('pNorth').value = project.ground.northDeg || 0;
-  $('imgInfo').textContent = project.ground.image
+  const gs = project.ground.source;
+  $('imgInfo').textContent = bgSrcErr ? '⚠ ' + bgSrcErr
+    : gs ? `Nền nét từ file gốc: ${gs.name || ''}${gs.kind === 'pdf' ? ` (PDF, trang ${gs.page || 1}${gs.pages > 1 ? '/' + gs.pages : ''})` : ''} · ${fmtSize(gs.size)}. Phóng to vẫn nét. Nếu tỉ lệ chưa đúng, dùng "📏 Đo tỉ lệ".`
+    : project.ground.image
     ? 'Đã có ảnh nền. Nếu tỉ lệ chưa đúng, dùng "📏 Đo tỉ lệ" trên thanh công cụ.'
-    : 'Chưa có ảnh nền — vẫn vẽ được trên lưới. Tải ảnh masterplan để vẽ theo cho chính xác.';
+    : 'Chưa có ảnh nền — vẫn vẽ được trên lưới. Tải ảnh hoặc PDF masterplan để vẽ theo cho chính xác.';
+  $('imgInfo').style.color = bgSrcErr ? 'var(--danger)' : '';
 
   $('towerList').innerHTML = project.towers.length
     ? project.towers.map(t => `<div class="towerItem ${t.id === sel.towerId ? 'sel' : ''}" data-id="${t.id}"><i style="background:${esc(t.color)}"></i><span><b>${esc(t.code)}</b> · ${t.floors} tầng · ${t.plans.length} lát cắt</span></div>`).join('')
@@ -1489,7 +1650,7 @@ function rotateTower(t, deg) {
   if (!all.length) return;
   const [x0, y0, x1, y1] = bbox(all), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
-  mapTower(t, ([x, y]) => [round(cx + (x - cx) * c - (y - cy) * s), round(cy + (x - cx) * s + (y - cy) * c)]);
+  mapTower(t, ([x, y]) => [fine(cx + (x - cx) * c - (y - cy) * s), fine(cy + (x - cx) * s + (y - cy) * c)]);
   commit();
 }
 
@@ -3137,8 +3298,35 @@ $('pW').onchange = e => {
 $('pNorth').onchange = e => { project.ground.northDeg = +e.target.value || 0; commit(); };
 $('pH').onchange = e => { const v = +e.target.value; if (v > 0) { project.ground.heightMeters = v; commit(); } else renderPanel(); };
 $('btnImg').onclick = () => $('fileImg').click();
+const fmtSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+const SMALL_IMG = 1.5e6;   // ảnh nhỏ hơn thế (và ≤ 3000px) thì giữ cách cũ: lưu thẳng vào JSON
+// Nền lớn: cất file gốc vào kho của trình duyệt, ảnh xem trước 3000px để mở nhanh + vẽ nét theo vùng đang nhìn
+async function setGroundFromFile(f) {
+  $('imgInfo').textContent = 'Đang đọc file…';
+  try {
+    const src = await GroundSource.save(f);
+    let page = 1;
+    if (src.pages > 1) {
+      const v = prompt(`File PDF có ${src.pages} trang. Dùng trang số mấy làm nền?`, '1');
+      if (v === null) { renderPanel(); return; }
+      page = Math.min(src.pages, Math.max(1, parseInt(v, 10) || 1));
+    }
+    src.page = page;
+    const h = await GroundSource.open(src, page);
+    project.ground.image = await h.preview(3000);
+    project.ground.source = src;
+    project.ground.heightMeters = round(project.ground.widthMeters * h.height / h.width);
+    loadBgImage(); renderPanel(); fit(); commit({ keepCamera: false });
+    firstPreview = true;
+    alert('Đã tải nền tổng mặt bằng (giữ file gốc nên phóng to vẫn nét). Bước tiếp theo: dùng "📏 Đo tỉ lệ" — bấm 2 điểm đã biết khoảng cách thực để nền đúng kích thước mét.');
+  } catch (err) {
+    alert('Không dùng được file này: ' + err.message);
+    renderPanel();
+  }
+}
 $('fileImg').onchange = () => {
   const f = $('fileImg').files[0]; if (!f) return;
+  if (GroundSource.isPdf(f) || f.size > SMALL_IMG) { $('fileImg').value = ''; setGroundFromFile(f); return; }
   const rd = new FileReader();
   rd.onload = () => {
     const img = new Image();
@@ -3152,7 +3340,9 @@ $('fileImg').onchange = () => {
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
         url = c.toDataURL('image/jpeg', .85);
       }
+      if (img.width > 3000 || img.height > 3000) { setGroundFromFile(f); return; }   // ảnh nhẹ nhưng nhiều điểm ảnh → cũng giữ file gốc
       project.ground.image = url;
+      delete project.ground.source;
       project.ground.heightMeters = round(project.ground.widthMeters * img.height / img.width);
       loadBgImage(); renderPanel(); fit(); commit({ keepCamera: false });
       firstPreview = true;
@@ -3163,7 +3353,7 @@ $('fileImg').onchange = () => {
   rd.readAsDataURL(f);
   $('fileImg').value = '';
 };
-$('btnImgClear').onclick = () => { if (!project.ground.image || !confirm('Bỏ ảnh nền?')) return; project.ground.image = null; loadBgImage(); renderPanel(); commit(); };
+$('btnImgClear').onclick = () => { if (!project.ground.image || !confirm('Bỏ ảnh nền?')) return; project.ground.image = null; delete project.ground.source; loadBgImage(); renderPanel(); commit(); };
 
 // ---- header
 $('btnNew').onclick = () => {
@@ -3178,13 +3368,22 @@ $('fileJson').onchange = async () => {
   try {
     const d = JSON.parse(await f.text());
     if (!Array.isArray(d.towers)) throw new Error('thiếu mảng "towers"');
+    if (d.ground?.sourceData) {   // JSON có kèm file gốc của nền → cất vào kho trình duyệt
+      d.ground.source = await GroundSource.importDataUrl(d.ground.sourceData, d.ground.source);
+      delete d.ground.sourceData;
+    }
     loadProject(d); commit();
   } catch (err) { alert('File JSON không hợp lệ: ' + err.message); }
   $('fileJson').value = '';
 };
-$('btnExport').onclick = () => {
+$('btnExport').onclick = async () => {
   const out = JSON.parse(JSON.stringify(project));
   out.towers.forEach(t => delete t.id);
+  const gs = project.ground.source;
+  if (gs && confirm(`Kèm file gốc của nền (${fmtSize(gs.size)}) vào JSON?\nOK = mở ở máy khác vẫn nét (file JSON nặng hơn) · Cancel = chỉ kèm ảnh xem trước`)) {
+    try { out.ground.sourceData = await GroundSource.exportDataUrl(gs); }
+    catch (err) { alert('Không đọc được file gốc: ' + err.message + '\nJSON sẽ chỉ kèm ảnh xem trước.'); }
+  }
   const blob = new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
